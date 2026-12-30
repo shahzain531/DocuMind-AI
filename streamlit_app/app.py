@@ -476,6 +476,7 @@ def get_api_key() -> str:
 
 API_KEY = get_api_key()
 GEMINI_READY = bool(API_KEY)
+CHAT_MODEL = "gemini-3.5-flash-lite"
 EMBEDDING_MODEL = "models/gemini-embedding-001"
 
 
@@ -655,14 +656,45 @@ def process_uploaded_pdfs(uploaded_files: list[Any]) -> tuple[int, list[str]]:
         return 0, errors
 
 
+def format_gemini_error(exc: Exception) -> str:
+    """Translate Gemini API exceptions into clear, actionable user-facing messages."""
+    raw = str(exc).strip()
+    lower = raw.lower()
+    if any(tok in lower for tok in ("429", "resource_exhausted", "quota", "rate limit")):
+        return (
+            "Gemini API quota or rate limit exceeded. "
+            "Please wait a moment and retry, or check your billing quota."
+        )
+    if any(tok in lower for tok in ("404", "not_found", "is not found", "no longer available")):
+        return (
+            f"The configured Gemini model ({CHAT_MODEL}) is unavailable or unsupported "
+            f"for this API version. Details: {raw}"
+        )
+    if any(tok in lower for tok in ("403", "401", "api_key_invalid", "permission_denied", "invalid api key")):
+        return (
+            "Gemini API key was rejected or lacks permission. "
+            "Please verify GEMINI_API_KEY in Streamlit Secrets."
+        )
+    if any(tok in lower for tok in ("timeout", "timed out", "connection", "network", "unreachable", "dns")):
+        return (
+            "Could not reach Gemini AI due to a network or timeout error. "
+            "Please check your connection and try again."
+        )
+    return raw or "An unexpected error occurred while contacting Gemini AI."
+
+
 def ask_documind(question: str, k: int = 5) -> tuple[str, list[dict[str, Any]]]:
     """Retrieve top passages from FAISS using the exact same embedding model and generate a cited Gemini answer."""
     store = _ensure_compatible_vector_store()
     if store is None:
         raise ValueError("Please upload and process at least one PDF first.")
 
-    query_vector = get_embeddings().embed_query(question)
-    docs = store.similarity_search_by_vector(query_vector, k=k)
+    try:
+        query_vector = get_embeddings().embed_query(question)
+        docs = store.similarity_search_by_vector(query_vector, k=k)
+    except Exception as exc:
+        raise RuntimeError(f"Document retrieval failed: {format_gemini_error(exc)}") from exc
+
     sources: list[dict[str, Any]] = []
     context_parts: list[str] = []
 
@@ -696,12 +728,15 @@ def ask_documind(question: str, k: int = 5) -> tuple[str, list[dict[str, Any]]]:
         f"Question: {question}"
     )
 
-    llm = ChatGoogleGenerativeAI(
-        model="gemini-2.5-flash",
-        google_api_key=API_KEY,
-        temperature=0.2,
-    )
-    response = llm.invoke(prompt)
+    try:
+        llm = ChatGoogleGenerativeAI(
+            model=CHAT_MODEL,
+            google_api_key=API_KEY,
+        )
+        response = llm.invoke(prompt)
+    except Exception as exc:
+        raise RuntimeError(format_gemini_error(exc)) from exc
+
     answer = response.content if isinstance(response.content, str) else str(response.content)
     return answer, sources
 
