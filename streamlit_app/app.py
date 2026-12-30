@@ -476,6 +476,16 @@ def get_api_key() -> str:
 
 API_KEY = get_api_key()
 GEMINI_READY = bool(API_KEY)
+EMBEDDING_MODEL = "models/gemini-embedding-001"
+
+
+def get_embeddings() -> GoogleGenerativeAIEmbeddings:
+    """Create the shared Gemini embedding client for both documents and queries."""
+    return GoogleGenerativeAIEmbeddings(
+        model=EMBEDDING_MODEL,
+        google_api_key=API_KEY,
+    )
+
 
 # ---------------------------------------------------------------------------
 # Session state initialization
@@ -484,6 +494,8 @@ def init_state() -> None:
     defaults: dict[str, Any] = {
         "messages": [],
         "vector_store": None,
+        "document_chunks": [],
+        "embedding_model": None,
         "documents_meta": [],
         "processed_hashes": set(),
         "pending_prompt": None,
@@ -503,14 +515,47 @@ def _file_digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
 
+def _ensure_compatible_vector_store() -> FAISS | None:
+    """Rebuild FAISS index if existing vectors were created with a different embedding model."""
+    store: FAISS | None = st.session_state.vector_store
+    stored_model = st.session_state.embedding_model
+    saved_chunks: list[Document] = st.session_state.document_chunks
+
+    if store is not None and stored_model == EMBEDDING_MODEL:
+        return store
+
+    if saved_chunks and GEMINI_READY:
+        rebuilt = FAISS.from_documents(saved_chunks, embedding=get_embeddings())
+        st.session_state.vector_store = rebuilt
+        st.session_state.embedding_model = EMBEDDING_MODEL
+        return rebuilt
+
+    if store is not None and stored_model != EMBEDDING_MODEL:
+        # Incompatible vectors without saved chunks — reset so files can be re-embedded cleanly
+        st.session_state.vector_store = None
+        st.session_state.embedding_model = None
+        st.session_state.processed_hashes = set()
+        st.session_state.documents_meta = []
+
+    return None
+
+
 def process_uploaded_pdfs(uploaded_files: list[Any]) -> tuple[int, list[str]]:
     """Extract PDF pages, split into overlapping chunks, embed, and store in FAISS."""
     if not GEMINI_READY:
         return 0, ["GEMINI_API_KEY is missing. Add it to Streamlit Secrets or environment variables."]
 
+    # Ensure we never mix vectors from an older embedding model into the new index
+    if (
+        st.session_state.vector_store is not None
+        and st.session_state.embedding_model != EMBEDDING_MODEL
+    ):
+        _ensure_compatible_vector_store()
+
     errors: list[str] = []
     new_docs: list[Document] = []
     new_meta: list[dict[str, Any]] = []
+    new_hashes: list[str] = []
 
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=1100,
@@ -576,7 +621,7 @@ def process_uploaded_pdfs(uploaded_files: list[Any]) -> tuple[int, list[str]]:
                     "hash": digest,
                 }
             )
-            st.session_state.processed_hashes.add(digest)
+            new_hashes.append(digest)
         except Exception as exc:
             errors.append(f"{file.name}: {exc}")
 
@@ -586,34 +631,38 @@ def process_uploaded_pdfs(uploaded_files: list[Any]) -> tuple[int, list[str]]:
 
     try:
         progress_bar.progress(82, text="Generating embeddings and updating FAISS index…")
-        embeddings = GoogleGenerativeAIEmbeddings(
-            model="models/text-embedding-004",
-            google_api_key=API_KEY,
-        )
+        embeddings = get_embeddings()
         batch_store = FAISS.from_documents(new_docs, embedding=embeddings)
-        if st.session_state.vector_store is None:
+        if (
+            st.session_state.vector_store is None
+            or st.session_state.embedding_model != EMBEDDING_MODEL
+        ):
             st.session_state.vector_store = batch_store
         else:
             st.session_state.vector_store.merge_from(batch_store)
 
+        st.session_state.embedding_model = EMBEDDING_MODEL
+        st.session_state.document_chunks.extend(new_docs)
         st.session_state.documents_meta.extend(new_meta)
+        st.session_state.processed_hashes.update(new_hashes)
         progress_bar.progress(100, text="Indexing complete.")
         time.sleep(0.35)
         progress_bar.empty()
         return len(new_meta), errors
     except Exception as exc:
         progress_bar.empty()
-        errors.append(f"Embedding error: {exc}")
+        errors.append(f"Embedding error ({EMBEDDING_MODEL}): {exc}")
         return 0, errors
 
 
 def ask_documind(question: str, k: int = 5) -> tuple[str, list[dict[str, Any]]]:
-    """Retrieve top passages from FAISS and generate a cited Gemini answer."""
-    store: FAISS | None = st.session_state.vector_store
+    """Retrieve top passages from FAISS using the exact same embedding model and generate a cited Gemini answer."""
+    store = _ensure_compatible_vector_store()
     if store is None:
         raise ValueError("Please upload and process at least one PDF first.")
 
-    docs = store.similarity_search(question, k=k)
+    query_vector = get_embeddings().embed_query(question)
+    docs = store.similarity_search_by_vector(query_vector, k=k)
     sources: list[dict[str, Any]] = []
     context_parts: list[str] = []
 
@@ -711,6 +760,8 @@ with st.sidebar:
 
         if st.button("Clear Library & Chat", use_container_width=True):
             st.session_state.vector_store = None
+            st.session_state.document_chunks = []
+            st.session_state.embedding_model = None
             st.session_state.documents_meta = []
             st.session_state.processed_hashes = set()
             st.session_state.messages = []
