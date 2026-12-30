@@ -1,0 +1,6 @@
+{
+  "name": "DocuMind AI",
+  "description": "Intelligent PDF document assistant powered by semantic search and Gemini AI for instant answers, summaries, and cited insights.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
