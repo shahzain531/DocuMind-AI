@@ -853,7 +853,7 @@ if not st.session_state.messages:
                     st.rerun()
 else:
     for idx, msg in enumerate(st.session_state.messages):
-        avatar = "U" if msg["role"] == "user" else "D"
+        avatar = "👤" if msg["role"] == "user" else "🤖"
         with st.chat_message(msg["role"], avatar=avatar):
             st.markdown(msg["content"])
 
@@ -922,10 +922,10 @@ if active_question:
                     "timestamp": datetime.now().isoformat(),
                 }
             )
-            with st.chat_message("user", avatar="U"):
+            with st.chat_message("user", avatar="👤"):
                 st.markdown(active_question)
 
-        with st.chat_message("assistant", avatar="D"):
+        with st.chat_message("assistant", avatar="🤖"):
             placeholder = st.empty()
             placeholder.markdown(
                 '<div class="dm-typing"><span></span><span></span><span></span></div>',
