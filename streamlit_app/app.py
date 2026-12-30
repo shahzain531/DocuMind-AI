@@ -6,13 +6,16 @@ Ready for Streamlit Community Cloud deployment.
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import json
 import os
 import time
 from datetime import datetime
 from typing import Any
 
 import streamlit as st
+import streamlit.components.v1 as components
 from dotenv import load_dotenv
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
@@ -656,6 +659,232 @@ def process_uploaded_pdfs(uploaded_files: list[Any]) -> tuple[int, list[str]]:
         return 0, errors
 
 
+_SKIP_BLOCK_TYPES = frozenset({"thought", "thinking", "reasoning", "signature", "metadata"})
+
+
+def _extract_text_parts(value: Any) -> list[str]:
+    """Recursively collect only human-readable text strings from Gemini/LangChain structures."""
+    if value is None:
+        return []
+
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return []
+        # Handle legacy history entries that were accidentally saved via str(list_of_blocks)
+        if (stripped.startswith("[") and stripped.endswith("]")) or (
+            stripped.startswith("{") and stripped.endswith("}")
+        ):
+            parsed: Any = None
+            try:
+                parsed = json.loads(stripped)
+            except Exception:
+                try:
+                    parsed = ast.literal_eval(stripped)
+                except Exception:
+                    parsed = None
+            if isinstance(parsed, (list, tuple, dict)):
+                nested = _extract_text_parts(parsed)
+                if nested:
+                    return nested
+                # Never fall back to raw metadata/signature-only serialized blocks
+                if isinstance(parsed, dict) and any(
+                    k in parsed for k in ("type", "extras", "signature", "metadata", "text", "parts", "content")
+                ):
+                    return []
+                if isinstance(parsed, (list, tuple)) and any(
+                    isinstance(item, dict)
+                    and any(k in item for k in ("type", "extras", "signature", "metadata", "text", "parts", "content"))
+                    for item in parsed
+                ):
+                    return []
+        return [value]
+
+    if isinstance(value, (list, tuple)):
+        parts: list[str] = []
+        for item in value:
+            parts.extend(_extract_text_parts(item))
+        return parts
+
+    if isinstance(value, dict):
+        block_type = str(value.get("type", "")).lower().strip()
+        if block_type in _SKIP_BLOCK_TYPES:
+            return []
+
+        if "text" in value and isinstance(value["text"], str):
+            text_val = value["text"].strip()
+            return [value["text"]] if text_val else []
+
+        # Recurse only into known container keys — never stringify metadata/extras/signatures
+        for key in ("content", "parts", "output_text"):
+            if key in value and value[key] is not None:
+                found = _extract_text_parts(value[key])
+                if found:
+                    return found
+        return []
+
+    # LangChain AIMessage / BaseMessage objects expose .content
+    if hasattr(value, "content"):
+        found = _extract_text_parts(getattr(value, "content"))
+        if found:
+            return found
+
+    # Google GenAI SDK response objects expose .output_text or .text
+    for attr in ("output_text", "text"):
+        if hasattr(value, attr):
+            raw_attr = getattr(value, attr)
+            if callable(raw_attr):
+                continue
+            found = _extract_text_parts(raw_attr)
+            if found:
+                return found
+
+    return []
+
+
+def extract_clean_response(response: Any) -> str:
+    """
+    Extract only clean, readable Markdown answer text from any Gemini or LangChain response.
+    Never returns raw lists, dicts, `type`, `extras`, `signature`, or internal API objects.
+    """
+    parts = [p for p in _extract_text_parts(response) if p and p.strip()]
+    if not parts:
+        return "I could not extract a readable answer from the response. Please try asking again."
+
+    # Preserve exact Markdown formatting when combining multiple text blocks
+    cleaned = "\n\n".join(p.strip() for p in parts)
+    return cleaned
+
+
+def render_copy_button(text: str, button_id: str) -> None:
+    """Render a single styled one-click Copy button that copies only clean answer text."""
+    safe_json_text = json.dumps(text).replace("</", "<\\/")
+    safe_btn_id = f"dm_copy_{button_id}"
+    html = f"""
+    <!doctype html>
+    <html>
+    <head>
+    <meta charset="utf-8" />
+    <style>
+      * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+      body {{
+        background: transparent;
+        font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+        overflow: hidden;
+      }}
+      .copy-btn {{
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        height: 40px;
+        min-width: 92px;
+        padding: 0 14px;
+        border-radius: 11px;
+        border: 1px solid #E2E8F0;
+        background: #FFFFFF;
+        color: #0F172A;
+        font-family: inherit;
+        font-size: 13.5px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: transform 120ms ease, background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+      }}
+      .copy-btn:hover {{
+        border-color: #C7D2FE;
+        background: #EEF2FF;
+        color: #3730A3;
+      }}
+      .copy-btn:active {{
+        transform: scale(0.98);
+      }}
+      .copy-btn.copied {{
+        border-color: #BBF7D0;
+        background: #F0FDF4;
+        color: #16A34A;
+      }}
+      .copy-btn.error {{
+        border-color: #FECACA;
+        background: #FEF2F2;
+        color: #DC2626;
+      }}
+      .copy-btn:focus-visible {{
+        outline: 2px solid #4F46E5;
+        outline-offset: 2px;
+      }}
+      @media (max-width: 768px) {{
+        .copy-btn {{ height: 42px; width: 100%; }}
+      }}
+    </style>
+    </head>
+    <body>
+      <button id="{safe_btn_id}" type="button" class="copy-btn" aria-label="Copy answer to clipboard">
+        <span id="{safe_btn_id}_label">Copy</span>
+      </button>
+      <script>
+        (function() {{
+          const textToCopy = {safe_json_text};
+          const btn = document.getElementById({json.dumps(safe_btn_id)});
+          const label = document.getElementById({json.dumps(safe_btn_id + "_label")});
+          let resetTimer = null;
+
+          function setState(text, cls) {{
+            if (resetTimer) clearTimeout(resetTimer);
+            label.textContent = text;
+            btn.classList.remove("copied", "error");
+            if (cls) btn.classList.add(cls);
+            resetTimer = setTimeout(function() {{
+              label.textContent = "Copy";
+              btn.classList.remove("copied", "error");
+            }}, 2000);
+          }}
+
+          function fallbackCopy(str) {{
+            const ta = document.createElement("textarea");
+            ta.value = str;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.top = "-9999px";
+            ta.style.left = "-9999px";
+            document.body.appendChild(ta);
+            ta.select();
+            ta.setSelectionRange(0, str.length);
+            let ok = false;
+            try {{
+              ok = document.execCommand("copy");
+            }} catch (e) {{
+              ok = false;
+            }}
+            document.body.removeChild(ta);
+            return ok;
+          }}
+
+          btn.addEventListener("click", async function() {{
+            try {{
+              if (navigator.clipboard && window.isSecureContext) {{
+                await navigator.clipboard.writeText(textToCopy);
+                setState("Copied!", "copied");
+              }} else if (fallbackCopy(textToCopy)) {{
+                setState("Copied!", "copied");
+              }} else {{
+                setState("Copy failed", "error");
+              }}
+            }} catch (err) {{
+              if (fallbackCopy(textToCopy)) {{
+                setState("Copied!", "copied");
+              }} else {{
+                setState("Copy failed", "error");
+              }}
+            }}
+          }});
+        }})();
+      </script>
+    </body>
+    </html>
+    """
+    components.html(html, height=44, scrolling=False)
+
+
 def format_gemini_error(exc: Exception) -> str:
     """Translate Gemini API exceptions into clear, actionable user-facing messages."""
     raw = str(exc).strip()
@@ -715,7 +944,12 @@ def ask_documind(question: str, k: int = 5) -> tuple[str, list[dict[str, Any]]]:
     history_lines: list[str] = []
     for msg in st.session_state.messages[-6:]:
         label = "User" if msg["role"] == "user" else "Assistant"
-        history_lines.append(f"{label}: {msg['content'][:800]}")
+        clean_hist = (
+            extract_clean_response(msg["content"])
+            if msg["role"] == "assistant"
+            else str(msg["content"])
+        )
+        history_lines.append(f"{label}: {clean_hist[:800]}")
 
     prompt = (
         "You are DocuMind AI, an expert document research assistant.\n"
@@ -737,7 +971,7 @@ def ask_documind(question: str, k: int = 5) -> tuple[str, list[dict[str, Any]]]:
     except Exception as exc:
         raise RuntimeError(format_gemini_error(exc)) from exc
 
-    answer = response.content if isinstance(response.content, str) else str(response.content)
+    answer = extract_clean_response(response)
     return answer, sources
 
 
@@ -889,8 +1123,16 @@ if not st.session_state.messages:
 else:
     for idx, msg in enumerate(st.session_state.messages):
         avatar = "👤" if msg["role"] == "user" else "🤖"
+        display_text = (
+            extract_clean_response(msg["content"])
+            if msg["role"] == "assistant"
+            else str(msg["content"])
+        )
+        if msg["role"] == "assistant" and display_text != msg["content"]:
+            st.session_state.messages[idx]["content"] = display_text
+
         with st.chat_message(msg["role"], avatar=avatar):
-            st.markdown(msg["content"])
+            st.markdown(display_text)
 
             if msg["role"] == "assistant":
                 sources = msg.get("sources", [])
@@ -902,12 +1144,9 @@ else:
                                 f"> {src['text'][:420]}{'…' if len(src['text']) > 420 else ''}"
                             )
 
-                action_cols = st.columns([1.2, 1.4, 0.7, 0.7, 5])
+                action_cols = st.columns([1.4, 1.5, 0.8, 0.8, 4.5])
                 with action_cols[0]:
-                    if st.button("Copy", key=f"copy_{idx}", help="Show copyable text block"):
-                        st.session_state.copy_target_idx = (
-                            None if st.session_state.copy_target_idx == idx else idx
-                        )
+                    render_copy_button(display_text, button_id=f"{idx}")
                 with action_cols[1]:
                     is_last = idx == len(st.session_state.messages) - 1
                     if is_last and st.button("Regenerate", key=f"regen_{idx}", help="Regenerate answer"):
@@ -926,9 +1165,6 @@ else:
                     if st.button("-" if dn_active else "Poor", key=f"dn_{idx}", help="Not helpful"):
                         st.session_state.messages[idx]["feedback"] = "down"
                         st.toast("Feedback saved.")
-
-                if st.session_state.copy_target_idx == idx:
-                    st.code(msg["content"], language="markdown")
 
 # ---------------------------------------------------------------------------
 # Smart chat input & response generation
@@ -967,12 +1203,13 @@ if active_question:
                 unsafe_allow_html=True,
             )
             try:
-                answer, sources = ask_documind(active_question)
-                placeholder.markdown(answer)
+                raw_answer, sources = ask_documind(active_question)
+                clean_answer = extract_clean_response(raw_answer)
+                placeholder.markdown(clean_answer)
                 st.session_state.messages.append(
                     {
                         "role": "assistant",
-                        "content": answer,
+                        "content": clean_answer,
                         "sources": sources,
                         "feedback": None,
                         "timestamp": datetime.now().isoformat(),
